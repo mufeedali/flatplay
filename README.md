@@ -9,9 +9,10 @@ Note that this is a **work in progress** and you might encounter issues along th
 Flatplay relies on the following external commands to be available on your system:
 
 - `git`
-- `gdbus`
+- `gdbus` (optional, for accessibility support)
 - `flatpak`
-- `flatpak-builder`
+- `flatpak-builder`, or the `org.flatpak.Builder` Flatpak
+- `patch` (only needed if your app uses patch sources)
 
 ## Installation & Usage
 
@@ -32,6 +33,10 @@ flatplay --help
 flatplay
 
 # This will attempt to build and run the project.
+
+# If your manifest fetches the app from git or a tarball,
+# use --devel to build your local checkout instead.
+flatplay --devel
 ```
 
 ## Integrate into editors
