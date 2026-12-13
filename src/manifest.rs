@@ -6,6 +6,14 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+fn from_yaml<T: serde::de::DeserializeOwned>(content: &str, path: &Path) -> Result<T> {
+    serde_saphyr::from_str(content).map_err(|error| {
+        let name = path.display().to_string();
+        let options = serde_saphyr::render_options! { source_name: Some(&name) };
+        anyhow::anyhow!(error.render_with_options(options))
+    })
+}
+
 pub fn is_valid_dbus_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
@@ -98,7 +106,7 @@ impl Manifest {
         let content = fs::read_to_string(path)?;
         let manifest: Self = match path.extension().and_then(|s| s.to_str()) {
             Some("json") => serde_json::from_str(&content)?,
-            Some("yaml" | "yml") => serde_saphyr::from_str(&content)?,
+            Some("yaml" | "yml") => from_yaml(&content, path)?,
             _ => return Err(anyhow::anyhow!("Unsupported manifest format")),
         };
         if !is_valid_dbus_name(&manifest.id) {
@@ -230,11 +238,8 @@ impl Manifest {
                 .map_err(|error| {
                     anyhow::anyhow!("Failed to parse module file {}: {error}", path.display())
                 })?,
-            Some("yaml" | "yml") => serde_saphyr::from_str(&content)
-                .or_else(|_| serde_saphyr::from_str::<Module>(&content).map(|m| vec![m]))
-                .map_err(|error| {
-                    anyhow::anyhow!("Failed to parse module file {}: {error}", path.display())
-                })?,
+            Some("yaml" | "yml") => from_yaml(&content, path)
+                .or_else(|_| from_yaml::<Module>(&content, path).map(|m| vec![m]))?,
             _ => return Err(anyhow::anyhow!("Unsupported module file format")),
         };
         Ok(modules)
@@ -616,5 +621,18 @@ finish-args:
         }
         let found = find_manifests_in_path(dir.path(), None);
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn yaml_errors_name_the_file() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut file = NamedTempFile::with_suffix(".yaml").unwrap();
+        file.write_all(b"id: org.example.App\nmodules: [unclosed\n")
+            .unwrap();
+        let error = Manifest::from_file(file.path()).unwrap_err().to_string();
+        let name = file.path().display().to_string();
+        assert!(error.contains(&name), "{error}");
     }
 }
