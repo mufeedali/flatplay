@@ -278,7 +278,12 @@ pub fn copy_dir_all(src: &Path, dest: &Path) -> Result<()> {
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        copy_entry(&src_path, &dest_path, metadata.file_type())?;
+        copy_entry(
+            &src_path,
+            &dest_path,
+            metadata.is_dir(),
+            metadata.is_symlink(),
+        )?;
     }
     Ok(())
 }
@@ -318,15 +323,21 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
     for entry in walker {
         let entry = entry?;
         let dest_path = dest.join(entry.path().strip_prefix(src)?);
-        copy_entry(entry.path(), &dest_path, entry.file_type())?;
+        let file_type = entry.file_type();
+        copy_entry(
+            entry.path(),
+            &dest_path,
+            file_type.is_dir(),
+            file_type.is_symlink(),
+        )?;
     }
     Ok(())
 }
 
-fn copy_entry(src: &Path, dest: &Path, file_type: std::fs::FileType) -> Result<()> {
-    let result = if file_type.is_dir() {
+fn copy_entry(src: &Path, dest: &Path, is_dir: bool, is_symlink: bool) -> Result<()> {
+    let result = if is_dir {
         std::fs::create_dir(dest)
-    } else if file_type.is_symlink() {
+    } else if is_symlink {
         std::fs::read_link(src).and_then(|target| std::os::unix::fs::symlink(target, dest))
     } else {
         std::fs::copy(src, dest).map(drop)
