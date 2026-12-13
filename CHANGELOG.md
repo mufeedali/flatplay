@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/mufeedali/flatplay/compare/v0.7.0...v0.8.0) - 2026-12-13
+
 ### Added
 
 - New `--devel` flag builds your app from your local checkout, even when the manifest fetches it from git or a tarball
 - Missing runtimes, SDKs and SDK extensions are reported up front, along with the command to install them
 - Support for `patch` sources in the app module
+- Support for `archive` sources in the app module
 
 ### Changed
 
