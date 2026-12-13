@@ -1,6 +1,5 @@
 use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
-use nix::unistd::{getpid, setpgid};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,10 +149,10 @@ fn run(command: Option<&Commands>, devel: bool) -> anyhow::Result<()> {
     let mut flatpak_manager = FlatpakManager::new(&mut state, devel);
     flatpak_manager.validate_manifest(command.is_none())?;
 
-    let pid = getpid();
-    setpgid(pid, pid)
+    // Lead a new process group, so a later instance can stop this one and everything it spawned.
+    rustix::process::setpgid(None, None)
         .map_err(|error| anyhow::anyhow!("Failed to set process group ID: {error}"))?;
-    let process_group_id = pid.as_raw().cast_unsigned();
+    let process_group_id = std::process::id();
 
     let _instance_lock = InstanceLock::acquire_or_takeover(&base_dir, process_group_id)?;
 

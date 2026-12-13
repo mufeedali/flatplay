@@ -8,7 +8,6 @@ use std::process::Stdio;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use dialoguer::{Select, theme::SimpleTheme};
-use nix::unistd::geteuid;
 
 use crate::build_dirs::BuildDirs;
 use crate::command::{
@@ -929,7 +928,8 @@ impl<'a> FlatpakManager<'a> {
         self.run()
     }
 
-    fn doc_portal_bind_mount_arg(uid: nix::unistd::Uid, app_id: &str) -> Option<String> {
+    fn doc_portal_bind_mount_arg(app_id: &str) -> Option<String> {
+        let uid = rustix::process::geteuid();
         let runtime_dir = env::var("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{uid}")));
@@ -958,8 +958,6 @@ impl<'a> FlatpakManager<'a> {
         sandbox: &BuildSandbox,
         with_dev_paths: bool,
     ) -> Result<Vec<String>> {
-        let uid = geteuid();
-
         let mut args: Vec<String> = vec![
             "build".to_string(),
             "--with-appdir".to_string(),
@@ -970,7 +968,7 @@ impl<'a> FlatpakManager<'a> {
             "--talk-name=org.a11y.Bus".to_string(),
         ];
 
-        if let Some(bind_mount_arg) = Self::doc_portal_bind_mount_arg(uid, &manifest.id) {
+        if let Some(bind_mount_arg) = Self::doc_portal_bind_mount_arg(&manifest.id) {
             args.push(bind_mount_arg);
         }
 

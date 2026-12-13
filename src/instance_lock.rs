@@ -1,10 +1,8 @@
 use anyhow::{Context, Result};
-use nix::errno::Errno;
-use nix::fcntl::{Flock, FlockArg};
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -26,7 +24,8 @@ struct ProcessMetadata {
 }
 
 pub struct InstanceLock {
-    file: Flock<File>,
+    // The lock is released when the file is closed.
+    file: File,
 }
 
 impl InstanceLock {
@@ -49,44 +48,33 @@ impl InstanceLock {
                 )
             })?;
 
-        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(file) => {
-                let mut lock = Self { file };
-                lock.write_current_metadata(process_group_id)?;
-                Ok(lock)
-            }
-            Err((file, Errno::EWOULDBLOCK)) => {
-                verbose("Instance lock is held by another process; requesting takeover.");
-                request_shutdown_from_lock(base_dir)?;
-
-                let deadline = Instant::now() + TAKEOVER_WAIT;
-                let mut unlocked_file = file;
-                loop {
-                    match Flock::lock(unlocked_file, FlockArg::LockExclusiveNonblock) {
-                        Ok(file) => {
-                            let mut lock = Self { file };
-                            lock.write_current_metadata(process_group_id)?;
-                            return Ok(lock);
-                        }
-                        Err((file, Errno::EWOULDBLOCK)) => {
-                            if Instant::now() >= deadline {
-                                anyhow::bail!(
-                                    "Could not acquire flatplay instance lock within {}s.",
-                                    TAKEOVER_WAIT.as_secs()
-                                );
-                            }
-                            unlocked_file = file;
-                            thread::sleep(TAKEOVER_POLL);
-                        }
-                        Err((_file, error)) => {
-                            return Err(anyhow::anyhow!(
-                                "Failed to acquire instance lock: {error}"
-                            ));
-                        }
+        let mut requested_takeover = false;
+        let deadline = Instant::now() + TAKEOVER_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    let mut lock = Self { file };
+                    lock.write_current_metadata(process_group_id)?;
+                    return Ok(lock);
+                }
+                Err(TryLockError::WouldBlock) if !requested_takeover => {
+                    verbose("Instance lock is held by another process; requesting takeover.");
+                    request_shutdown_from_lock(base_dir)?;
+                    requested_takeover = true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "Could not acquire flatplay instance lock within {}s.",
+                            TAKEOVER_WAIT.as_secs()
+                        );
                     }
+                    thread::sleep(TAKEOVER_POLL);
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(anyhow::anyhow!("Failed to acquire instance lock: {error}"));
                 }
             }
-            Err((_file, error)) => Err(anyhow::anyhow!("Failed to acquire instance lock: {error}")),
         }
     }
 
@@ -98,7 +86,7 @@ impl InstanceLock {
             start_time_ticks: process_start_time_ticks(process_id)?,
         };
 
-        let file = &mut *self.file;
+        let file = &mut self.file;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         serde_json::to_writer_pretty(&mut *file, &metadata)?;
@@ -129,8 +117,9 @@ pub fn request_shutdown_from_lock(base_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let process_group = Pid::from_raw(previous_process.group_id.cast_signed());
-    match killpg(process_group, Signal::SIGTERM) {
+    let process_group = Pid::from_raw(previous_process.group_id.cast_signed())
+        .context("Invalid process group ID in instance lock metadata")?;
+    match kill_process_group(process_group, Signal::TERM) {
         Ok(()) => {
             status_success(format!(
                 "Successfully stopped flatplay process group (PGID: {})",
@@ -138,7 +127,7 @@ pub fn request_shutdown_from_lock(base_dir: &Path) -> Result<()> {
             ));
             Ok(())
         }
-        Err(Errno::ESRCH) => {
+        Err(Errno::SRCH) => {
             status_warn("No running flatplay process found (stale lock metadata). Cleaning up.");
             clear_lock_metadata(&lock_file_path)?;
             Ok(())
