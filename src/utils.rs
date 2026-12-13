@@ -241,6 +241,99 @@ pub fn path_to_str(path: &Path) -> Result<&str> {
         .context("Path contains invalid UTF-8 characters")
 }
 
+/// The current architecture as Flatpak names it, which differs from Rust's for a few.
+pub fn flatpak_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86" => "i386",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
+        other => other,
+    }
+}
+
+/// Copies the project at `src` into `dest`. Inside a git repository only files that git
+/// tracks or doesn't ignore are copied, so build output and caches stay behind; tracked
+/// files that were deleted from disk are skipped. Outside a repository everything is copied.
+/// Flatplay's own `.flatplay` directory is never copied.
+pub fn copy_dir_all(src: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)
+        .with_context(|| format!("Failed to create directory {}", dest.display()))?;
+    let Some(files) = git_listed_files(src) else {
+        return copy_tree(src, dest);
+    };
+    for rel in files {
+        if rel.starts_with(".flatplay") {
+            continue;
+        }
+        let src_path = src.join(&rel);
+        let dest_path = dest.join(&rel);
+        let Ok(metadata) = src_path.symlink_metadata() else {
+            continue; // Tracked but deleted from disk.
+        };
+        if metadata.is_dir() {
+            // Submodules and untracked nested repositories are listed as a single directory.
+            copy_dir_all(&src_path, &dest_path)?;
+            continue;
+        }
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        copy_entry(&src_path, &dest_path, metadata.file_type())?;
+    }
+    Ok(())
+}
+
+/// Files in `dir` that git tracks or doesn't ignore, or `None` if `dir` isn't in a repository.
+fn git_listed_files(dir: &Path) -> Option<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let args = [
+        "-C",
+        dir.to_str()?,
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let output = crate::command::run_command_output("git", &args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let files = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        .collect();
+    Some(files)
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    let walker = walkdir::WalkDir::new(src)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| entry.file_name() != ".flatplay");
+    // WalkDir visits parents before children, so each destination directory already exists.
+    for entry in walker {
+        let entry = entry?;
+        let dest_path = dest.join(entry.path().strip_prefix(src)?);
+        copy_entry(entry.path(), &dest_path, entry.file_type())?;
+    }
+    Ok(())
+}
+
+fn copy_entry(src: &Path, dest: &Path, file_type: std::fs::FileType) -> Result<()> {
+    let result = if file_type.is_dir() {
+        std::fs::create_dir(dest)
+    } else if file_type.is_symlink() {
+        std::fs::read_link(src).and_then(|target| std::os::unix::fs::symlink(target, dest))
+    } else {
+        std::fs::copy(src, dest).map(drop)
+    };
+    result.with_context(|| format!("Failed to copy {} to {}", src.display(), dest.display()))
+}
+
 pub fn download_file(url: &str, dest: &Path) -> Result<()> {
     let response = ureq::get(url)
         .call()
@@ -520,5 +613,79 @@ mod tests {
 
         assert!(download_file(&url, &archive_path).is_err());
         mock.assert();
+    }
+
+    #[test]
+    fn test_copy_dir_all_skips_flatplay() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("file.txt"), b"hi").unwrap();
+        std::fs::create_dir_all(src.path().join(".flatplay")).unwrap();
+        std::fs::write(src.path().join(".flatplay/state.json"), b"{}").unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let dest_root = dest.path().join("out");
+        copy_dir_all(src.path(), &dest_root).unwrap();
+
+        assert_eq!(std::fs::read(dest_root.join("file.txt")).unwrap(), b"hi");
+        assert!(!dest_root.join(".flatplay").exists());
+    }
+
+    #[test]
+    fn test_copy_dir_all_in_git_repo_skips_ignored_and_deleted_files() {
+        let src = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(src.path())
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(src.path().join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(src.path().join("tracked.txt"), b"tracked").unwrap();
+        std::fs::write(src.path().join("deleted.txt"), b"gone").unwrap();
+        git(&["add", "."]);
+        std::fs::remove_file(src.path().join("deleted.txt")).unwrap();
+        std::fs::write(src.path().join("tracked.txt"), b"edited").unwrap();
+        std::fs::write(src.path().join("untracked.txt"), b"new").unwrap();
+        std::fs::create_dir_all(src.path().join("target")).unwrap();
+        std::fs::write(src.path().join("target/output"), b"build").unwrap();
+        std::fs::create_dir_all(src.path().join(".flatplay")).unwrap();
+        std::fs::write(src.path().join(".flatplay/state.json"), b"{}").unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        copy_dir_all(src.path(), dest.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read(dest.path().join("tracked.txt")).unwrap(),
+            b"edited"
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("untracked.txt")).unwrap(),
+            b"new"
+        );
+        assert!(!dest.path().join("deleted.txt").exists());
+        assert!(!dest.path().join("target").exists());
+        assert!(!dest.path().join(".flatplay").exists());
+        assert!(!dest.path().join(".git").exists());
+    }
+
+    #[test]
+    fn test_copy_dir_all_preserves_symlinks() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("real.txt"), b"hi").unwrap();
+        std::os::unix::fs::symlink("real.txt", src.path().join("link.txt")).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let dest_root = dest.path().join("out");
+        copy_dir_all(src.path(), &dest_root).unwrap();
+
+        let link = dest_root.join("link.txt");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("real.txt"));
+        assert_eq!(std::fs::read(&link).unwrap(), b"hi");
     }
 }

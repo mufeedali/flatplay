@@ -1,7 +1,9 @@
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -15,12 +17,22 @@ use crate::command::{
 use crate::manifest::{BuildOptions, Manifest, Module, find_manifests_in_path};
 use crate::state::State;
 use crate::utils::{
-    build_font_config, download_file, extract_archive, get_a11y_bus_args, get_fonts_args,
-    get_host_env, guess_archive_type, path_to_str, status, status_info, status_success,
-    status_warn, verbose, verify_sha256_hex, version_less_than,
+    build_font_config, copy_dir_all, download_file, extract_archive, flatpak_arch,
+    get_a11y_bus_args, get_fonts_args, get_host_env, guess_archive_type, path_to_str, status,
+    status_info, status_success, status_warn, verbose, verify_sha256_hex, version_less_than,
 };
 
 use sha2::{Digest, Sha256};
+
+const FLATPAK_DEST: &str = "/app";
+
+struct ModuleRun<'a> {
+    repo_dir: &'a str,
+    source_dir: &'a Path,
+    name: &'a str,
+    extra_fs: Vec<String>,
+    sandbox: BuildSandbox,
+}
 
 struct BuildSandbox {
     fs_ws: String,
@@ -55,17 +67,44 @@ impl<'a> FlatpakManager<'a> {
             .context("No active manifest")?;
         manifest.last_module_name(manifest_path)
     }
-    fn compute_manifest_hash(path: &Path) -> Result<String> {
-        let content = fs::read(path)?;
-        let mut hasher = Sha256::new();
-        hasher.update(&content);
-        let result = hasher.finalize();
 
+    fn compute_manifest_hash(path: &Path) -> Result<String> {
+        let mut hasher = Sha256::new();
+        Self::hash_file_into(&mut hasher, path)?;
+        if let Ok(manifest) = Manifest::from_file(path) {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            Self::hash_module_files(&mut hasher, &manifest.modules, parent)?;
+        }
+        let result = hasher.finalize();
         let mut hash = String::with_capacity(64);
         for b in result {
             write!(&mut hash, "{b:02x}")?;
         }
         Ok(hash)
+    }
+
+    /// Adds the contents of module files the manifest references, since editing those
+    /// doesn't change the manifest file itself.
+    fn hash_module_files(hasher: &mut Sha256, modules: &[Module], dir: &Path) -> Result<()> {
+        for module in modules {
+            match module {
+                Module::Reference(name) => {
+                    let path = dir.join(name);
+                    if path.is_file() {
+                        Self::hash_file_into(hasher, &path)?;
+                    }
+                }
+                Module::Object { modules, .. } => Self::hash_module_files(hasher, modules, dir)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn hash_file_into(hasher: &mut Sha256, path: &Path) -> Result<()> {
+        let content = fs::read(path)
+            .with_context(|| format!("Failed to read {} for hashing", path.display()))?;
+        hasher.update(content);
+        Ok(())
     }
 
     fn find_manifests(&self) -> Result<Vec<PathBuf>> {
@@ -269,82 +308,135 @@ impl<'a> FlatpakManager<'a> {
         let repo_dir = self.build_dirs.repo_dir();
         let repo_dir_str = path_to_str(&repo_dir)?;
 
-        self.download_application_sources()?;
-
         let module = self.application_module()?;
+        let source_root = self.prepare_application_sources(&module)?;
+
         let Module::Object {
             name,
             buildsystem,
+            builddir,
+            subdir,
             config_opts,
             build_commands,
             build_options: module_build_options,
             post_install,
             ..
-        } = module
+        } = &module
         else {
             return Err(anyhow::anyhow!(
                 "Application module is not a defined module"
             ));
         };
 
+        let source_dir = if let Some(subdir) = subdir {
+            source_root.join(subdir)
+        } else {
+            source_root
+        };
+        let source_dir = source_dir
+            .canonicalize()
+            .with_context(|| format!("Source directory not found: {}", source_dir.display()))?;
+
         let merged_config = manifest.merged_config_opts(config_opts.as_deref());
         let module_bo = module_build_options.as_ref();
         let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
 
+        let sandbox = self.build_sandbox(module_bo, manifest);
+        let ctx = ModuleRun {
+            repo_dir: repo_dir_str,
+            source_dir: &source_dir,
+            name,
+            extra_fs: self.module_build_fs(name, &source_dir)?,
+            sandbox,
+        };
+
         match buildsystem.as_deref() {
-            Some("meson") => self.run_meson(repo_dir_str, rebuild, &merged_config, module_bo)?,
-            Some("cmake" | "cmake-ninja") => {
-                self.run_cmake(repo_dir_str, rebuild, &merged_config, module_bo)?;
+            Some("meson") => self.run_meson(&ctx, rebuild, &merged_config)?,
+            Some("cmake" | "cmake-ninja") => self.run_cmake(&ctx, rebuild, &merged_config)?,
+            Some("simple") => {
+                self.run_simple(&ctx, manifest, build_commands.as_ref(), num_cpus)?;
             }
-            Some("simple") => self.run_simple(
-                manifest,
-                repo_dir_str,
-                build_commands.as_ref(),
-                module_bo,
-                &name,
-                num_cpus,
-            )?,
             Some("qmake") => {
                 return Err(anyhow::anyhow!("qmake build system is not supported"));
             }
-            _ => self.run_autotools(repo_dir_str, rebuild, &merged_config, module_bo, num_cpus)?,
+            _ => self.run_autotools(
+                &ctx,
+                rebuild,
+                &merged_config,
+                num_cpus,
+                builddir.unwrap_or(false),
+            )?,
         }
         if let Some(post_install) = post_install {
-            let sandbox = self.build_sandbox(module_bo, manifest);
-            for command in &post_install {
-                let processed = Self::substitute_vars(command, &manifest.id, &name, num_cpus);
-                let args = Self::build_command(&sandbox, repo_dir_str, &processed, &[], &[]);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
+            for command in post_install {
+                let processed = substitute_vars(command, &manifest.id, name, num_cpus);
+                self.run_shell_in_sandbox(&ctx, &processed)?;
             }
         }
 
         Ok(())
     }
 
-    fn download_application_sources(&self) -> Result<()> {
-        let module = self.application_module()?;
+    fn prepare_application_sources(&self, module: &Module) -> Result<PathBuf> {
         let Module::Object { name, sources, .. } = module else {
             return Err(anyhow::anyhow!(
                 "Application module is not a defined module"
             ));
         };
-        let source_dir = self.build_dirs.build_dir().join(&name);
+        let manifest_path = self
+            .state
+            .active_manifest
+            .as_ref()
+            .context("No active manifest")?;
+        let manifest_dir = manifest_path
+            .parent()
+            .context("Manifest path has no parent directory")?;
 
+        if let Some(dir_path) = dir_source_path(sources, manifest_dir)
+            && !sources_need_work_copy(sources)
+        {
+            verbose(format!(
+                "Using local directory source for {name}: {}",
+                dir_path.display()
+            ));
+            return Ok(dir_path);
+        }
+
+        let source_dir = self.build_dirs.build_dir().join(name);
         if source_dir.exists() {
             fs::remove_dir_all(&source_dir)?;
         }
 
-        for source in &sources {
+        for source in sources {
             let Some(source_type) = source.get("type").and_then(|v| v.as_str()) else {
                 return Err(anyhow::anyhow!(
                     "Source in module '{name}' is missing a type field"
                 ));
             };
             match source_type {
-                "git" => self.handle_git_source(source, &name, &source_dir)?,
-                "dir" => verbose(format!("Using local directory source for {name}")),
-                "archive" => self.handle_archive_source(source, &name, &source_dir)?,
-                "file" => self.handle_file_source(source, &name, &source_dir)?,
+                "git" => self.handle_git_source(source, name, &source_dir)?,
+                "dir" => {
+                    let path = source.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                        anyhow::anyhow!("Dir source in module '{name}' must specify path")
+                    })?;
+                    let src = resolve_path(manifest_dir, path);
+                    status(format!(
+                        "Using directory source for {name}: {}",
+                        src.display()
+                    ));
+                    copy_dir_all(&src, &source_dir)?;
+                }
+                "archive" => {
+                    self.handle_archive_source(source, name, &source_dir, manifest_dir)?;
+                }
+                "file" => self.handle_file_source(source, name, &source_dir, manifest_dir)?,
+                "patch" => {
+                    let path = source.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                        anyhow::anyhow!("Patch source in module '{name}' must specify path")
+                    })?;
+                    let patch_path = resolve_path(manifest_dir, path);
+                    apply_patch(&patch_path, &source_dir)?;
+                }
                 other => {
                     return Err(anyhow::anyhow!(
                         "Source type '{other}' in module '{name}' is not yet supported"
@@ -352,7 +444,7 @@ impl<'a> FlatpakManager<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(source_dir)
     }
 
     fn handle_git_source(
@@ -436,6 +528,7 @@ impl<'a> FlatpakManager<'a> {
         source: &serde_json::Value,
         name: &str,
         source_dir: &Path,
+        manifest_dir: &Path,
     ) -> Result<()> {
         let is_url = source.get("url").and_then(|v| v.as_str()).is_some();
         let url = source
@@ -473,15 +566,11 @@ impl<'a> FlatpakManager<'a> {
                 },
                 ToString::to_string,
             );
+        fs::create_dir_all(self.build_dirs.build_dir())?;
+        fs::create_dir_all(source_dir)?;
         let archive_path = self.build_dirs.build_dir().join(&filename);
 
-        if is_url {
-            status(format!("Downloading {name} from {url}"));
-            download_file(url, &archive_path)?;
-        } else {
-            status(format!("Copying {name} from {url}"));
-            fs::copy(url, &archive_path)?;
-        }
+        fetch_source(name, is_url, url, manifest_dir, &archive_path)?;
         verify_sha256_hex(&archive_path, sha256)?;
         extract_archive(&archive_path, &archive_type, source_dir, strip)?;
         fs::remove_file(&archive_path).ok();
@@ -493,6 +582,7 @@ impl<'a> FlatpakManager<'a> {
         source: &serde_json::Value,
         name: &str,
         source_dir: &Path,
+        manifest_dir: &Path,
     ) -> Result<()> {
         let url = source
             .get("url")
@@ -515,25 +605,14 @@ impl<'a> FlatpakManager<'a> {
                 ToString::to_string,
             );
 
+        let is_url = source.get("url").and_then(|v| v.as_str()).is_some();
+        let dest_path = source_dir.join(&filename);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fetch_source(name, is_url, url, manifest_dir, &dest_path)?;
         if let Some(expected) = source.get("sha256").and_then(|v| v.as_str()) {
-            let is_url = source.get("url").and_then(|v| v.as_str()).is_some();
-            let temp_path = self.build_dirs.build_dir().join(&filename);
-            if is_url {
-                status(format!("Downloading {name} from {url}"));
-                download_file(url, &temp_path)?;
-            } else {
-                status(format!("Copying {name} from {url}"));
-                fs::copy(url, &temp_path)?;
-            }
-            verify_sha256_hex(&temp_path, expected)?;
-            let dest_path = source_dir.join(&filename);
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(&temp_path, &dest_path)?;
-        } else {
-            status(format!("Copying {name} from {url}"));
-            fs::copy(url, source_dir.join(&filename))?;
+            verify_sha256_hex(&dest_path, expected)?;
         }
         Ok(())
     }
@@ -555,311 +634,173 @@ impl<'a> FlatpakManager<'a> {
         }
     }
 
-    fn sandbox_args<'s>(
-        sandbox: &'s BuildSandbox,
-        repo_dir_str: &'s str,
-        extra_fs: &'s [&'s str],
-    ) -> Vec<&'s str> {
-        let mut args: Vec<&str> =
-            vec!["build", "--share=network", &sandbox.fs_ws, &sandbox.fs_repo];
-        args.extend_from_slice(extra_fs);
-        args.extend(sandbox.env_args.iter().map(String::as_str));
-        args.extend(sandbox.path_overrides.iter().map(String::as_str));
-        args.push(repo_dir_str);
-        args
+    fn module_build_fs(&self, module_name: &str, source_dir: &Path) -> Result<Vec<String>> {
+        let src = path_to_str(source_dir)?;
+        let run_build = format!("/run/build/{module_name}");
+        Ok(vec![
+            format!("--filesystem={src}"),
+            format!("--bind-mount={run_build}={src}"),
+            format!("--bind-mount=/run/active-build={src}"),
+            format!("--env=FLATPAK_BUILDER_BUILDDIR={run_build}"),
+            format!("--build-dir={run_build}"),
+        ])
     }
 
-    fn build_command<'s>(
-        sandbox: &'s BuildSandbox,
-        repo_dir_str: &'s str,
-        command: &'s str,
-        extra_fs: &'s [&'s str],
-        extra_args: &'s [&'s str],
-    ) -> Vec<&'s str> {
-        let mut args = Self::sandbox_args(sandbox, repo_dir_str, extra_fs);
-        let split: Vec<&str> = command.split_whitespace().collect();
-        args.extend(&split);
-        args.extend_from_slice(extra_args);
-        args
-    }
-
-    fn substitute_vars(
-        command: &str,
-        flatpak_id: &str,
-        module_name: &str,
-        num_cpus: usize,
-    ) -> String {
-        command
-            .replace("${FLATPAK_ID}", flatpak_id)
-            .replace("${FLATPAK_ARCH}", std::env::consts::ARCH)
-            .replace("${FLATPAK_DEST}", "/app")
-            .replace("${FLATPAK_BUILDER_N_JOBS}", &num_cpus.to_string())
-            .replace(
-                "${FLATPAK_BUILDER_BUILDDIR}",
-                &format!("/run/build/{module_name}"),
-            )
-    }
-
-    fn run_meson(
+    fn run_argv_in_sandbox(
         &self,
-        repo_dir_str: &str,
-        rebuild: bool,
-        config_opts: &[&str],
-        module_build_options: Option<&BuildOptions>,
+        ctx: &ModuleRun<'_>,
+        extra_fs: &[String],
+        argv: &[String],
     ) -> Result<()> {
-        let manifest = self.manifest.as_ref().context("No manifest available")?;
-        let module = self.application_module()?;
-        let Module::Object {
-            name,
-            subdir,
-            sources,
-            ..
-        } = module
-        else {
-            return Err(anyhow::anyhow!(
-                "Application module is not a defined module"
-            ));
-        };
-        let source_dir = {
-            let base = if let Some(source) = sources.first() {
-                if let (Some("dir"), Some(path)) = (
-                    source.get("type").and_then(|v| v.as_str()),
-                    source.get("path").and_then(|v| v.as_str()),
-                ) {
-                    let manifest_path = self
-                        .state
-                        .active_manifest
-                        .as_ref()
-                        .context("No active manifest")?;
-                    let manifest_dir = manifest_path
-                        .parent()
-                        .context("Manifest path has no parent directory")?;
-                    manifest_dir.join(path)
-                } else {
-                    self.build_dirs.build_dir().join(&name)
-                }
-            } else {
-                self.build_dirs.build_dir().join(&name)
-            };
-            if let Some(subdir) = &subdir {
-                base.join(subdir)
-            } else {
-                base
-            }
-        };
-        let source_dir = source_dir
-            .canonicalize()
-            .context("Source directory not found")?;
-        let source_dir_str = path_to_str(&source_dir)?;
+        let mut args = vec![
+            "build".into(),
+            "--share=network".into(),
+            ctx.sandbox.fs_ws.clone(),
+            ctx.sandbox.fs_repo.clone(),
+        ];
+        args.extend(ctx.extra_fs.iter().cloned());
+        args.extend(extra_fs.iter().cloned());
+        args.extend(ctx.sandbox.env_args.iter().cloned());
+        args.extend(ctx.sandbox.path_overrides.iter().cloned());
+        args.push(ctx.repo_dir.to_string());
+        args.extend(argv.iter().cloned());
+        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_command_for_purpose(
+            "flatpak",
+            &args_ref,
+            Some(self.state.base_dir.as_path()),
+            RunPurpose::Build,
+            &argv.join(" "),
+        )
+    }
+
+    fn run_shell_in_sandbox(&self, ctx: &ModuleRun<'_>, script: &str) -> Result<()> {
+        let argv = vec!["/bin/sh".into(), "-c".into(), script.to_string()];
+        self.run_argv_in_sandbox(ctx, &[], &argv)
+    }
+
+    fn build_system_dir_str(&self) -> Result<String> {
         let build_dir = self.build_dirs.build_system_dir();
-        let build_dir_str = path_to_str(&build_dir)?;
-        let sandbox = self.build_sandbox(module_build_options, manifest);
-        let fs_builddir = format!("--filesystem={build_dir_str}");
-        let extra_fs = [fs_builddir.as_str()];
+        fs::create_dir_all(&build_dir)?;
+        path_to_str(&build_dir).map(str::to_string)
+    }
+
+    fn ninja_build_and_install(
+        &self,
+        ctx: &ModuleRun<'_>,
+        extra_fs: &[String],
+        build_dir_str: &str,
+        install_argv: &[&str],
+    ) -> Result<()> {
+        self.run_argv_in_sandbox(
+            ctx,
+            extra_fs,
+            &["ninja".into(), "-C".into(), build_dir_str.to_string()],
+        )?;
+        let install: Vec<String> = install_argv.iter().map(|s| (*s).to_string()).collect();
+        self.run_argv_in_sandbox(ctx, extra_fs, &install)
+    }
+
+    fn run_meson(&self, ctx: &ModuleRun<'_>, rebuild: bool, config_opts: &[&str]) -> Result<()> {
+        let source_dir_str = path_to_str(ctx.source_dir)?;
+        let build_dir_str = self.build_system_dir_str()?;
+        let build_fs = [format!("--filesystem={build_dir_str}")];
 
         if !rebuild {
-            let mut args = Self::sandbox_args(&sandbox, repo_dir_str, &extra_fs);
-            args.extend(&["meson", "setup"]);
-            args.extend_from_slice(config_opts);
-            args.extend(&["--prefix=/app", source_dir_str, build_dir_str]);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
+            // Install libraries to /app/lib, where the app looks for them at runtime.
+            let mut argv: Vec<String> = vec![
+                "meson".into(),
+                "setup".into(),
+                format!("--prefix={FLATPAK_DEST}"),
+                format!("--libdir={FLATPAK_DEST}/lib"),
+            ];
+            argv.extend(config_opts.iter().map(|s| (*s).to_string()));
+            argv.extend([source_dir_str.to_string(), build_dir_str.clone()]);
+            self.run_argv_in_sandbox(ctx, &build_fs, &argv)?;
         }
 
-        {
-            let ninja_cmd = format!("ninja -C {build_dir_str}");
-            let args = Self::build_command(&sandbox, repo_dir_str, &ninja_cmd, &extra_fs, &[]);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
-        }
-        {
-            let install_cmd = format!("meson install -C {build_dir_str}");
-            let args = Self::build_command(&sandbox, repo_dir_str, &install_cmd, &extra_fs, &[]);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-        }
+        self.ninja_build_and_install(
+            ctx,
+            &build_fs,
+            &build_dir_str,
+            &["meson", "install", "-C", build_dir_str.as_str()],
+        )
     }
 
-    fn run_cmake(
-        &self,
-        repo_dir_str: &str,
-        rebuild: bool,
-        config_opts: &[&str],
-        module_build_options: Option<&BuildOptions>,
-    ) -> Result<()> {
-        let manifest = self.manifest.as_ref().context("No manifest available")?;
-        let module = self.application_module()?;
-        let Module::Object {
-            name,
-            subdir,
-            sources,
-            ..
-        } = module
-        else {
-            return Err(anyhow::anyhow!(
-                "Application module is not a defined module"
-            ));
-        };
-        let source_dir = {
-            let base = if let Some(source) = sources.first() {
-                if let (Some("dir"), Some(path)) = (
-                    source.get("type").and_then(|v| v.as_str()),
-                    source.get("path").and_then(|v| v.as_str()),
-                ) {
-                    let manifest_path = self
-                        .state
-                        .active_manifest
-                        .as_ref()
-                        .context("No active manifest")?;
-                    let manifest_dir = manifest_path
-                        .parent()
-                        .context("Manifest path has no parent directory")?;
-                    manifest_dir.join(path)
-                } else {
-                    self.build_dirs.build_dir().join(&name)
-                }
-            } else {
-                self.build_dirs.build_dir().join(&name)
-            };
-            if let Some(subdir) = &subdir {
-                base.join(subdir)
-            } else {
-                base
-            }
-        }
-        .canonicalize()
-        .context("Source directory not found")?;
-        let source_dir_str = path_to_str(&source_dir)?;
-        let build_dir = self.build_dirs.build_system_dir();
-        let build_dir_str = path_to_str(&build_dir)?;
-        let sandbox = self.build_sandbox(module_build_options, manifest);
-        let fs_builddir = format!("--filesystem={build_dir_str}");
-        let extra_fs = [fs_builddir.as_str()];
+    fn run_cmake(&self, ctx: &ModuleRun<'_>, rebuild: bool, config_opts: &[&str]) -> Result<()> {
+        let source_dir_str = path_to_str(ctx.source_dir)?;
+        let build_dir_str = self.build_system_dir_str()?;
+        let build_fs = [format!("--filesystem={build_dir_str}")];
 
         if !rebuild {
-            let b_flag = format!("-B{build_dir_str}");
-            let mut args = Self::sandbox_args(&sandbox, repo_dir_str, &extra_fs);
-            args.extend(&["cmake", "-G", "Ninja", &b_flag]);
-            args.extend(&[
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=1",
-                "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-                "-DCMAKE_INSTALL_PREFIX=/app",
-            ]);
-            args.extend_from_slice(config_opts);
-            args.push(source_dir_str);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
+            // Install libraries to /app/lib, where the app looks for them at runtime.
+            let mut argv: Vec<String> = vec![
+                "cmake".into(),
+                "-G".into(),
+                "Ninja".into(),
+                format!("-B{build_dir_str}"),
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=1".into(),
+                "-DCMAKE_BUILD_TYPE=RelWithDebInfo".into(),
+                format!("-DCMAKE_INSTALL_PREFIX={FLATPAK_DEST}"),
+                "-DCMAKE_INSTALL_LIBDIR:PATH=lib".into(),
+            ];
+            argv.extend(config_opts.iter().map(|s| (*s).to_string()));
+            argv.push(source_dir_str.to_string());
+            self.run_argv_in_sandbox(ctx, &build_fs, &argv)?;
         }
 
-        {
-            let ninja_cmd = format!("ninja -C {build_dir_str}");
-            let args = Self::build_command(&sandbox, repo_dir_str, &ninja_cmd, &extra_fs, &[]);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
-        }
-        {
-            let install_cmd = format!("ninja -C {build_dir_str} install");
-            let args = Self::build_command(&sandbox, repo_dir_str, &install_cmd, &extra_fs, &[]);
-            run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-        }
+        self.ninja_build_and_install(
+            ctx,
+            &build_fs,
+            &build_dir_str,
+            &["ninja", "-C", build_dir_str.as_str(), "install"],
+        )
     }
 
     fn run_simple(
         &self,
+        ctx: &ModuleRun<'_>,
         manifest: &Manifest,
-        repo_dir_str: &str,
         build_commands: Option<&Vec<String>>,
-        module_build_options: Option<&BuildOptions>,
-        module_name: &str,
         num_cpus: usize,
     ) -> Result<()> {
-        if let Some(commands) = build_commands {
-            let sandbox = self.build_sandbox(module_build_options, manifest);
-            for command in commands {
-                let processed = Self::substitute_vars(command, &manifest.id, module_name, num_cpus);
-                let args = Self::build_command(&sandbox, repo_dir_str, &processed, &[], &[]);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
-            }
+        let Some(commands) = build_commands else {
+            return Ok(());
+        };
+        for command in commands {
+            let processed = substitute_vars(command, &manifest.id, ctx.name, num_cpus);
+            self.run_shell_in_sandbox(ctx, &processed)?;
         }
         Ok(())
     }
 
     fn run_autotools(
         &self,
-        repo_dir_str: &str,
+        ctx: &ModuleRun<'_>,
         rebuild: bool,
         config_opts: &[&str],
-        module_build_options: Option<&BuildOptions>,
         num_cpus: usize,
+        use_builddir: bool,
     ) -> Result<()> {
-        let manifest = self.manifest.as_ref().context("No manifest available")?;
-        let module = self.application_module()?;
-        let Module::Object {
-            name,
-            builddir,
-            subdir,
-            ..
-        } = module
-        else {
-            return Err(anyhow::anyhow!(
-                "Application module is not a defined module"
-            ));
-        };
-        let source_dir = {
-            let base = self.build_dirs.build_dir().join(&name);
-            if let Some(subdir) = &subdir {
-                base.join(subdir)
-            } else {
-                base
-            }
-        };
-        let use_builddir = builddir.unwrap_or(false);
+        let source_dir_str = path_to_str(ctx.source_dir)?;
+        let jobs_flag = format!("-j{num_cpus}");
 
-        let sandbox = self.build_sandbox(module_build_options, manifest);
-        let source_dir_str = path_to_str(&source_dir)?;
+        if !rebuild {
+            let mut argv = vec![
+                format!("{source_dir_str}/configure"),
+                format!("--prefix={FLATPAK_DEST}"),
+            ];
+            argv.extend(config_opts.iter().map(|s| (*s).to_string()));
+            self.run_argv_in_sandbox(ctx, &[], &argv)?;
+        }
 
-        match (rebuild, use_builddir) {
-            (false, true) => {
-                let mut args = Self::sandbox_args(&sandbox, repo_dir_str, &[]);
-                let configure_path = format!("{source_dir_str}/configure");
-                args.extend(&[&configure_path, "--prefix=/app"]);
-                args.extend_from_slice(config_opts);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
-
-                let build_dir = self.build_dirs.build_system_dir();
-                let build_dir_str = path_to_str(&build_dir)?;
-                let fs_builddir = format!("--filesystem={build_dir_str}");
-                let extra_fs = [fs_builddir.as_str()];
-                let jobs_flag = format!("-j{num_cpus}");
-                let make_args = ["V=0", jobs_flag.as_str(), "install"];
-                let args =
-                    Self::build_command(&sandbox, repo_dir_str, "make", &extra_fs, &make_args);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-            }
-            (false, false) => {
-                let mut args = Self::sandbox_args(&sandbox, repo_dir_str, &[]);
-                let configure_path = format!("{source_dir_str}/configure");
-                args.extend(&[&configure_path, "--prefix=/app"]);
-                args.extend_from_slice(config_opts);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))?;
-
-                let jobs_flag = format!("-j{num_cpus}");
-                let make_args = ["V=0", jobs_flag.as_str(), "install"];
-                let args = Self::build_command(&sandbox, repo_dir_str, "make", &[], &make_args);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-            }
-            (true, true) => {
-                let build_dir = self.build_dirs.build_system_dir();
-                let build_dir_str = path_to_str(&build_dir)?;
-                let fs_builddir = format!("--filesystem={build_dir_str}");
-                let extra_fs = [fs_builddir.as_str()];
-                let jobs_flag = format!("-j{num_cpus}");
-                let make_args = ["V=0", jobs_flag.as_str(), "install"];
-                let args =
-                    Self::build_command(&sandbox, repo_dir_str, "make", &extra_fs, &make_args);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-            }
-            (true, false) => {
-                let jobs_flag = format!("-j{num_cpus}");
-                let make_args = ["V=0", jobs_flag.as_str(), "install"];
-                let args = Self::build_command(&sandbox, repo_dir_str, "make", &[], &make_args);
-                run_command("flatpak", &args, Some(self.state.base_dir.as_path()))
-            }
+        let make = ["make".into(), "V=0".into(), jobs_flag, "install".into()];
+        if use_builddir {
+            let build_dir_str = self.build_system_dir_str()?;
+            let build_fs = [format!("--filesystem={build_dir_str}")];
+            self.run_argv_in_sandbox(ctx, &build_fs, &make)
+        } else {
+            self.run_argv_in_sandbox(ctx, &[], &make)
         }
     }
 
@@ -965,6 +906,29 @@ impl<'a> FlatpakManager<'a> {
         self.run()
     }
 
+    fn doc_portal_bind_mount_arg(uid: nix::unistd::Uid, app_id: &str) -> Option<String> {
+        let runtime_dir = env::var("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{uid}")));
+        let doc_dir = runtime_dir.join("doc");
+        if !doc_dir.is_dir() {
+            verbose("Document portal not running; skipping doc bind-mount");
+            return None;
+        }
+        let by_app_dir = doc_dir.join("by-app").join(app_id);
+        if let Err(error) = fs::create_dir_all(&by_app_dir) {
+            status_warn(format!(
+                "Cannot create doc portal by-app dir {}: {error}; skipping doc bind-mount",
+                by_app_dir.display()
+            ));
+            return None;
+        }
+        Some(format!(
+            "--bind-mount={}=/run/user/{uid}/doc/by-app/{app_id}",
+            path_to_str(&doc_dir).ok()?
+        ))
+    }
+
     fn sandbox_run_args(
         manifest: &Manifest,
         repo_dir: &Path,
@@ -972,21 +936,20 @@ impl<'a> FlatpakManager<'a> {
         with_dev_paths: bool,
     ) -> Result<Vec<String>> {
         let uid = geteuid();
-        let bind_mount_arg = format!(
-            "--bind-mount=/run/user/{uid}/doc=/run/user/{uid}/doc/by-app/{}",
-            manifest.id
-        );
 
         let mut args: Vec<String> = vec![
             "build".to_string(),
             "--with-appdir".to_string(),
             "--allow=devel".to_string(),
-            bind_mount_arg,
             sandbox.fs_ws.clone(),
             sandbox.fs_repo.clone(),
             "--talk-name=org.freedesktop.portal.*".to_string(),
             "--talk-name=org.a11y.Bus".to_string(),
         ];
+
+        if let Some(bind_mount_arg) = Self::doc_portal_bind_mount_arg(uid, &manifest.id) {
+            args.push(bind_mount_arg);
+        }
 
         let host_env = get_host_env();
         verbose(format!(
@@ -1258,5 +1221,116 @@ impl<'a> FlatpakManager<'a> {
         } else {
             status_success("Ready. Run `flatplay` to build.");
         }
+    }
+}
+
+pub fn substitute_vars(
+    command: &str,
+    flatpak_id: &str,
+    module_name: &str,
+    num_cpus: usize,
+) -> String {
+    command
+        .replace("${FLATPAK_ID}", flatpak_id)
+        .replace("${FLATPAK_ARCH}", flatpak_arch())
+        .replace("${FLATPAK_DEST}", FLATPAK_DEST)
+        .replace("${FLATPAK_BUILDER_N_JOBS}", &num_cpus.to_string())
+        .replace(
+            "${FLATPAK_BUILDER_BUILDDIR}",
+            &format!("/run/build/{module_name}"),
+        )
+}
+
+fn source_type(value: &serde_json::Value) -> Option<&str> {
+    value.get("type").and_then(|t| t.as_str())
+}
+
+fn sources_need_work_copy(sources: &[serde_json::Value]) -> bool {
+    sources
+        .iter()
+        .any(|s| matches!(source_type(s), Some("file" | "patch" | "archive" | "git")))
+}
+
+fn dir_source_path(sources: &[serde_json::Value], manifest_dir: &Path) -> Option<PathBuf> {
+    sources.iter().find_map(|s| {
+        if source_type(s) == Some("dir") {
+            s.get("path")
+                .and_then(|p| p.as_str())
+                .map(|p| resolve_path(manifest_dir, p))
+        } else {
+            None
+        }
+    })
+}
+
+/// Downloads `location` if it's a URL, otherwise copies it from a path relative to the manifest.
+fn fetch_source(
+    name: &str,
+    is_url: bool,
+    location: &str,
+    manifest_dir: &Path,
+    dest: &Path,
+) -> Result<()> {
+    if is_url {
+        status(format!("Downloading {name} from {location}"));
+        return download_file(location, dest);
+    }
+    let src = resolve_path(manifest_dir, location);
+    status(format!("Copying {name} from {}", src.display()));
+    fs::copy(&src, dest).with_context(|| format!("Failed to copy {}", src.display()))?;
+    Ok(())
+}
+
+fn resolve_path(manifest_dir: &Path, path: &str) -> PathBuf {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        manifest_dir.join(p)
+    }
+}
+
+fn apply_patch(patch_path: &Path, target: &Path) -> Result<()> {
+    fs::create_dir_all(target)?;
+    let data = fs::read(patch_path)
+        .with_context(|| format!("Failed to read patch {}", patch_path.display()))?;
+    let status = std::process::Command::new("patch")
+        .args(["-p1", "--forward", "--batch"])
+        .current_dir(target)
+        .stdin(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(stdin) = child.stdin.as_mut() {
+                stdin.write_all(&data)?;
+            }
+            child.wait()
+        });
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => anyhow::bail!(
+            "Failed to apply patch {} (exit {:?})",
+            patch_path.display(),
+            s.code()
+        ),
+        Err(error) => Err(error).context(format!(
+            "Failed to apply patch {} (is `patch` available?)",
+            patch_path.display()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_need_work_copy_detects_overlays() {
+        let dir_only = vec![serde_json::json!({"type": "dir", "path": "."})];
+        assert!(!sources_need_work_copy(&dir_only));
+        let with_patch = vec![
+            serde_json::json!({"type": "dir", "path": "."}),
+            serde_json::json!({"type": "patch", "path": "fix.patch"}),
+        ];
+        assert!(sources_need_work_copy(&with_patch));
     }
 }

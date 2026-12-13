@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +64,8 @@ pub enum Module {
         post_install: Option<Vec<String>>,
         #[serde(default)]
         sources: Vec<serde_json::Value>,
+        #[serde(default)]
+        modules: Vec<Module>,
     },
     Reference(String),
 }
@@ -215,24 +216,13 @@ impl Manifest {
     }
 
     pub fn last_module_name(&self, manifest_path: &Path) -> Result<String> {
-        match self.modules.last() {
-            Some(Module::Object { name, .. }) => Ok(name.clone()),
-            Some(Module::Reference(ref_name)) => {
-                let parent = manifest_path
-                    .parent()
-                    .context("Manifest path has no parent directory")?;
-                let ref_path = parent.join(ref_name);
-                let modules = Self::load_module_file(&ref_path)?;
-                match modules.into_iter().last() {
-                    Some(Module::Object { name, .. }) => Ok(name),
-                    _ => Ok(ref_name.clone()),
-                }
-            }
-            None => Err(anyhow::anyhow!("Manifest has no modules")),
+        match self.application_module(manifest_path)? {
+            Module::Object { name, .. } => Ok(name),
+            Module::Reference(name) => Ok(name),
         }
     }
 
-    fn load_module_file(path: &Path) -> Result<Vec<Module>> {
+    pub fn load_module_file(path: &Path) -> Result<Vec<Module>> {
         let content = fs::read_to_string(path)?;
         let modules: Vec<Module> = match path.extension().and_then(|s| s.to_str()) {
             Some("json") => serde_json::from_str(&content)
@@ -258,18 +248,21 @@ impl Manifest {
         manifest_append: Option<&str>,
         module_append: Option<&str>,
     ) -> Option<String> {
-        let host_value = env::var(var).ok();
+        // Passing PATH replaces the sandbox's own, so only do it when the manifest changes it.
+        let has_override = manifest_prepend.is_some()
+            || module_prepend.is_some()
+            || manifest_append.is_some()
+            || module_append.is_some();
+        if !has_override {
+            return None;
+        }
         let parts: Vec<&str> = manifest_prepend
             .into_iter()
             .chain(module_prepend)
-            .chain(host_value.as_deref())
             .chain(defaults.iter().copied())
             .chain(manifest_append)
             .chain(module_append)
             .collect();
-        if parts.is_empty() {
-            return None;
-        }
         Some(format!("--env={var}={}", parts.join(":")))
     }
 }
@@ -490,6 +483,116 @@ finish-args:
                 .to_string()
                 .contains("Invalid application ID")
         );
+    }
+
+    fn sample_object(name: &str, nested: Vec<Module>) -> Module {
+        Module::Object {
+            name: name.into(),
+            buildsystem: Some("meson".into()),
+            builddir: None,
+            subdir: None,
+            config_opts: None,
+            build_commands: None,
+            build_options: None,
+            post_install: None,
+            sources: vec![],
+            modules: nested,
+        }
+    }
+
+    #[test]
+    fn stop_at_name_is_last_top_level_module() {
+        let manifest = Manifest {
+            id: "org.example.App".into(),
+            sdk: "org.gnome.Sdk".into(),
+            runtime: "org.gnome.Platform".into(),
+            runtime_version: "47".into(),
+            command: "app".into(),
+            x_run_args: None,
+            modules: vec![
+                sample_object("dep", vec![sample_object("nested-dep", vec![])]),
+                sample_object("app", vec![]),
+            ],
+            finish_args: vec![],
+            build_options: BuildOptions::default(),
+            sdk_extensions: vec![],
+            cleanup: vec![],
+        };
+        let path = std::path::PathBuf::from("/tmp/manifest.json");
+        assert_eq!(manifest.last_module_name(&path).unwrap(), "app");
+    }
+
+    #[test]
+    fn stop_at_name_keeps_grouping_parent() {
+        let manifest = Manifest {
+            id: "org.example.App".into(),
+            sdk: "org.gnome.Sdk".into(),
+            runtime: "org.gnome.Platform".into(),
+            runtime_version: "47".into(),
+            command: "app".into(),
+            x_run_args: None,
+            modules: vec![sample_object(
+                "wrapper",
+                vec![sample_object("inner", vec![])],
+            )],
+            finish_args: vec![],
+            build_options: BuildOptions::default(),
+            sdk_extensions: vec![],
+            cleanup: vec![],
+        };
+        let path = std::path::PathBuf::from("/tmp/manifest.json");
+        assert_eq!(manifest.last_module_name(&path).unwrap(), "wrapper");
+    }
+
+    #[test]
+    fn path_overrides_omitted_without_prepend_append() {
+        let manifest = Manifest {
+            id: "org.example.App".into(),
+            sdk: "org.gnome.Sdk".into(),
+            runtime: "org.gnome.Platform".into(),
+            runtime_version: "47".into(),
+            command: "app".into(),
+            x_run_args: None,
+            modules: vec![],
+            finish_args: vec![],
+            build_options: BuildOptions::default(),
+            sdk_extensions: vec![],
+            cleanup: vec![],
+        };
+        assert!(manifest.path_overrides(None).is_empty());
+    }
+
+    #[test]
+    fn path_overrides_do_not_include_host_path() {
+        let build_options = BuildOptions {
+            prepend_path: Some("/app/extra/bin".into()),
+            ..BuildOptions::default()
+        };
+        let manifest = Manifest {
+            id: "org.example.App".into(),
+            sdk: "org.gnome.Sdk".into(),
+            runtime: "org.gnome.Platform".into(),
+            runtime_version: "47".into(),
+            command: "app".into(),
+            x_run_args: None,
+            modules: vec![],
+            finish_args: vec![],
+            build_options,
+            sdk_extensions: vec![],
+            cleanup: vec![],
+        };
+        let overrides = manifest.path_overrides(None);
+        let path = overrides.iter().find(|a| a.starts_with("--env=PATH="));
+        let path = path.expect("PATH override");
+        let host = std::env::var("PATH").unwrap_or_default();
+        if !host.is_empty() {
+            assert!(
+                !path.contains(&host),
+                "host PATH leaked into sandbox: {path}"
+            );
+        }
+        assert!(path.contains("/app/extra/bin"));
+        assert!(path.contains("/app/bin"));
     }
 
     #[test]
