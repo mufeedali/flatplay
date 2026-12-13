@@ -15,6 +15,7 @@ use crate::command::{
     RunPurpose, flatpak_builder, run_command, run_command_for_purpose, run_command_output,
 };
 use crate::manifest::{BuildOptions, Manifest, Module, find_manifests_in_path};
+use crate::runtime_check::check_runtime_requirements;
 use crate::state::State;
 use crate::utils::{
     build_font_config, copy_dir_all, download_file, extract_archive, flatpak_arch,
@@ -258,6 +259,8 @@ impl<'a> FlatpakManager<'a> {
         if self.manifest.is_some() {
             self.print_manifest_info();
             self.check_manifest_changed()?;
+            let manifest = self.manifest.as_ref().context("No manifest available")?;
+            check_runtime_requirements(manifest)?;
         }
 
         self.init()?;
@@ -280,18 +283,24 @@ impl<'a> FlatpakManager<'a> {
         let repo_dir = self.build_dirs.repo_dir();
 
         status(format!("{}", "Initializing build environment...".bold()));
-        run_command(
-            "flatpak",
-            &[
-                "build-init",
-                path_to_str(&repo_dir)?,
-                &manifest.id,
-                &manifest.sdk,
-                &manifest.runtime,
-                &manifest.runtime_version,
-            ],
-            Some(self.state.base_dir.as_path()),
-        )
+        let mut args: Vec<String> = vec![
+            "build-init".into(),
+            path_to_str(&repo_dir)?.to_string(),
+            manifest.id.clone(),
+            manifest.sdk.clone(),
+            manifest.runtime.clone(),
+            manifest.runtime_version.clone(),
+        ];
+        for ext in &manifest.sdk_extensions {
+            args.push(format!("--sdk-extension={ext}"));
+        }
+        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_command("flatpak", &args_ref, Some(self.state.base_dir.as_path())).with_context(|| {
+            format!(
+                "flatpak build-init failed; try: flatpak install {}//{}",
+                manifest.sdk, manifest.runtime_version
+            )
+        })
     }
 
     fn init(&self) -> Result<()> {
