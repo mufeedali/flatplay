@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
 pub fn is_valid_dbus_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
@@ -273,11 +274,29 @@ impl Manifest {
     }
 }
 
+/// Common build and dependency directories to skip when searching for manifests.
+/// Hidden directories are always skipped as well.
+const MANIFEST_SCAN_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "vendor",
+    "_build",
+    "build",
+    "dist",
+    "__pycache__",
+    "venv",
+];
+
+/// Quick text check to skip files that clearly aren't manifests before parsing them.
+fn looks_like_manifest(content: &str) -> bool {
+    content.contains("app-id")
+        || content.contains("app_id")
+        || (content.contains("runtime") && content.contains("sdk") && content.contains("modules"))
+}
+
 /// Recursively finds manifest files in the given path, optionally excluding a prefix subtree.
 /// Returns a sorted Vec of manifest file paths, prioritizing ".Devel." manifests and shallower paths.
 pub fn find_manifests_in_path(path: &Path, exclude_prefix: Option<&Path>) -> Vec<PathBuf> {
-    use walkdir::WalkDir;
-
     let mut manifests = vec![];
 
     let path = match path.canonicalize() {
@@ -301,24 +320,27 @@ pub fn find_manifests_in_path(path: &Path, exclude_prefix: Option<&Path>) -> Vec
         }
     });
 
-    let walker = WalkDir::new(&path).into_iter().filter_entry(|entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|s| s.starts_with('.'))
-        {
-            return false;
-        }
-        if let Some(prefix) = &exclude_prefix
-            && entry.path().starts_with(prefix)
-        {
-            return false;
-        }
-        true
-    });
+    let walker = WalkDir::new(&path)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.starts_with('.') {
+                return false;
+            }
+            if entry.file_type().is_dir() && MANIFEST_SCAN_SKIP_DIRS.iter().any(|d| *d == name) {
+                return false;
+            }
+            if let Some(prefix) = &exclude_prefix
+                && entry.path().starts_with(prefix)
+            {
+                return false;
+            }
+            true
+        });
 
     for entry_result in walker {
         let entry = match entry_result {
@@ -331,13 +353,7 @@ pub fn find_manifests_in_path(path: &Path, exclude_prefix: Option<&Path>) -> Vec
         if !entry.file_type().is_file() {
             continue;
         }
-        if !matches!(
-            entry.path().extension().and_then(|s| s.to_str()),
-            Some("json" | "yaml" | "yml")
-        ) {
-            continue;
-        }
-        if Manifest::from_file(entry.path()).is_ok() {
+        if is_manifest_file(entry.path()) {
             manifests.push(entry.into_path());
         }
     }
@@ -351,6 +367,14 @@ pub fn find_manifests_in_path(path: &Path, exclude_prefix: Option<&Path>) -> Vec
     });
 
     manifests
+}
+
+fn is_manifest_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("json" | "yaml" | "yml")
+    ) && fs::read_to_string(path).is_ok_and(|content| looks_like_manifest(&content))
+        && Manifest::from_file(path).is_ok()
 }
 
 #[cfg(test)]
@@ -466,5 +490,28 @@ finish-args:
                 .to_string()
                 .contains("Invalid application ID")
         );
+    }
+
+    #[test]
+    fn looks_like_manifest_reads_past_long_header() {
+        let padding = "x".repeat(8192);
+        let content = format!(
+            "id: org.example.App\nruntime: r\nsdk: s\nfinish-args: [{padding}]\nmodules: []\n"
+        );
+        assert!(looks_like_manifest(&content));
+    }
+
+    #[test]
+    fn manifest_scan_skips_hidden_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"id": "org.example.App", "runtime": "org.gnome.Platform", "runtime-version": "47", "sdk": "org.gnome.Sdk", "command": "app", "modules": []}"#;
+        std::fs::write(dir.path().join("org.example.App.json"), manifest).unwrap();
+        for hidden in [".flatpak-builder/build/app", ".flatpak/build"] {
+            let sub = dir.path().join(hidden);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("org.example.App.json"), manifest).unwrap();
+        }
+        let found = find_manifests_in_path(dir.path(), None);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }
