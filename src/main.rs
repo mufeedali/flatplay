@@ -10,6 +10,7 @@ mod command;
 mod flatpak_manager;
 mod instance_lock;
 mod manifest;
+mod runtime_check;
 mod state;
 mod utils;
 
