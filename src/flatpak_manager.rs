@@ -46,6 +46,7 @@ pub struct FlatpakManager<'a> {
     state: &'a mut State,
     manifest: Option<Manifest>,
     build_dirs: BuildDirs,
+    devel: bool,
 }
 
 impl<'a> FlatpakManager<'a> {
@@ -56,7 +57,12 @@ impl<'a> FlatpakManager<'a> {
             .active_manifest
             .as_ref()
             .context("No active manifest")?;
-        manifest.application_module(manifest_path)
+        let module = manifest.application_module(manifest_path)?;
+        if self.devel {
+            force_local_app_sources(module, &self.state.base_dir)
+        } else {
+            Ok(module)
+        }
     }
 
     fn last_module_name(&self) -> Result<String> {
@@ -156,7 +162,7 @@ impl<'a> FlatpakManager<'a> {
         }
     }
 
-    pub fn new(state: &'a mut State) -> Self {
+    pub fn new(state: &'a mut State, devel: bool) -> Self {
         let manifest =
             state
                 .active_manifest
@@ -176,6 +182,7 @@ impl<'a> FlatpakManager<'a> {
             state,
             manifest,
             build_dirs,
+            devel,
         }
     }
 
@@ -336,6 +343,13 @@ impl<'a> FlatpakManager<'a> {
                 "Application module is not a defined module"
             ));
         };
+
+        if self.devel {
+            status_info(format!(
+                "Devel mode: building app module from local tree ({})",
+                self.state.base_dir.display()
+            ));
+        }
 
         let source_dir = if let Some(subdir) = subdir {
             source_root.join(subdir)
@@ -1328,9 +1342,135 @@ fn apply_patch(patch_path: &Path, target: &Path) -> Result<()> {
     }
 }
 
+/// Points the app module at `local_root` instead of its git, archive or dir sources,
+/// keeping any file and patch sources on top.
+pub(crate) fn force_local_app_sources(module: Module, local_root: &Path) -> Result<Module> {
+    let Module::Object {
+        name,
+        buildsystem,
+        builddir,
+        subdir,
+        config_opts,
+        build_commands,
+        build_options,
+        post_install,
+        sources,
+        modules,
+    } = module
+    else {
+        return Err(anyhow::anyhow!(
+            "Cannot use --devel with a non-object application module"
+        ));
+    };
+
+    let local_path = path_to_str(local_root)?.to_string();
+    let mut new_sources = vec![serde_json::json!({
+        "type": "dir",
+        "path": local_path,
+    })];
+
+    for source in sources {
+        match source_type(&source) {
+            Some("file" | "patch") => new_sources.push(source),
+            Some("git" | "archive" | "dir") | None => {}
+            Some(other) => {
+                return Err(anyhow::anyhow!(
+                    "Unsupported source type '{other}' in application module '{name}'"
+                ));
+            }
+        }
+    }
+
+    Ok(Module::Object {
+        name,
+        buildsystem,
+        builddir,
+        subdir,
+        config_opts,
+        build_commands,
+        build_options,
+        post_install,
+        sources: new_sources,
+        modules,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_local_replaces_git_with_dir() {
+        let module = Module::Object {
+            name: "app".into(),
+            buildsystem: Some("meson".into()),
+            builddir: Some(true),
+            subdir: None,
+            config_opts: None,
+            build_commands: None,
+            build_options: None,
+            post_install: None,
+            sources: vec![serde_json::json!({
+                "type": "git",
+                "url": "https://example.com/app.git",
+                "branch": "main"
+            })],
+            modules: vec![],
+        };
+        let local = PathBuf::from("/home/dev/app");
+        let out = force_local_app_sources(module, &local).unwrap();
+        match out {
+            Module::Object { sources, name, .. } => {
+                assert_eq!(name, "app");
+                assert_eq!(sources.len(), 1);
+                assert_eq!(sources[0]["type"], "dir");
+                assert_eq!(sources[0]["path"], "/home/dev/app");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn force_local_keeps_file_and_patch_overlays() {
+        let module = Module::Object {
+            name: "app".into(),
+            buildsystem: Some("meson".into()),
+            builddir: None,
+            subdir: None,
+            config_opts: None,
+            build_commands: None,
+            build_options: None,
+            post_install: None,
+            sources: vec![
+                serde_json::json!({
+                    "type": "git",
+                    "url": "https://example.com/app.git"
+                }),
+                serde_json::json!({
+                    "type": "file",
+                    "path": "extra.conf"
+                }),
+                serde_json::json!({
+                    "type": "patch",
+                    "path": "fix.patch"
+                }),
+            ],
+            modules: vec![],
+        };
+        let out = force_local_app_sources(module, Path::new("/proj")).unwrap();
+        match out {
+            Module::Object { sources, .. } => {
+                assert_eq!(sources.len(), 3);
+                assert_eq!(sources[0]["type"], "dir");
+                assert_eq!(sources[0]["path"], "/proj");
+                assert_eq!(sources[1]["type"], "file");
+                assert_eq!(sources[1]["path"], "extra.conf");
+                assert_eq!(sources[2]["type"], "patch");
+                assert_eq!(sources[2]["path"], "fix.patch");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn sources_need_work_copy_detects_overlays() {

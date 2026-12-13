@@ -32,6 +32,10 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
+    /// Build the app from your local checkout instead of the sources in its manifest
+    #[arg(long, global = true)]
+    devel: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -110,7 +114,7 @@ fn check_dependencies() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run(command: Option<&Commands>) -> anyhow::Result<()> {
+fn run(command: Option<&Commands>, devel: bool) -> anyhow::Result<()> {
     ctrlc::set_handler(|| {
         INTERRUPTED.store(true, Ordering::SeqCst);
     })?;
@@ -133,17 +137,17 @@ fn run(command: Option<&Commands>) -> anyhow::Result<()> {
 
     if let Some(Commands::SelectManifest { path }) = &command {
         request_shutdown_from_lock(&base_dir)?;
-        let mut flatpak_manager = FlatpakManager::new(&mut state);
+        let mut flatpak_manager = FlatpakManager::new(&mut state, devel);
         return flatpak_manager.select_manifest(path.clone());
     }
 
     if matches!(&command, Some(Commands::Clean)) {
         request_shutdown_from_lock(&base_dir)?;
-        let mut flatpak_manager = FlatpakManager::new(&mut state);
+        let mut flatpak_manager = FlatpakManager::new(&mut state, devel);
         return flatpak_manager.clean();
     }
 
-    let mut flatpak_manager = FlatpakManager::new(&mut state);
+    let mut flatpak_manager = FlatpakManager::new(&mut state, devel);
     flatpak_manager.validate_manifest(command.is_none())?;
 
     let pid = getpid();
@@ -185,7 +189,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         command => {
-            if let Err(error) = run(command.as_ref()) {
+            if let Err(error) = run(command.as_ref(), cli.devel) {
                 // Check if this was an intentional interruption (Ctrl+C)
                 if crate::command::is_interrupted_error(&error) {
                     eprintln!();
