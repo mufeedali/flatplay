@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editing a module file that the manifest includes now triggers a rebuild
 - Your app exiting with an error is no longer reported as a failed build, and its exit code is passed on
 - Apps start even when the document portal isn't running
+- Errors in a YAML manifest now say which file they're in
 - Manifest search is faster in large projects
 
 ## [0.7.0](https://github.com/mufeedali/flatplay/compare/v0.6.0...v0.7.0) - 2026-05-12
