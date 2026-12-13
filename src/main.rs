@@ -114,9 +114,7 @@ fn check_dependencies() -> anyhow::Result<()> {
 }
 
 fn run(command: Option<&Commands>, devel: bool) -> anyhow::Result<()> {
-    ctrlc::set_handler(|| {
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    })?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, &INTERRUPTED)?;
 
     let base_dir = get_base_dir()?;
     let mut state = State::load(&base_dir)?;
