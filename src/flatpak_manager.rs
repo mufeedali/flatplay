@@ -9,7 +9,9 @@ use dialoguer::{Select, theme::SimpleTheme};
 use nix::unistd::geteuid;
 
 use crate::build_dirs::BuildDirs;
-use crate::command::{flatpak_builder, run_command};
+use crate::command::{
+    RunPurpose, flatpak_builder, run_command, run_command_for_purpose, run_command_output,
+};
 use crate::manifest::{BuildOptions, Manifest, Module, find_manifests_in_path};
 use crate::state::State;
 use crate::utils::{
@@ -140,28 +142,21 @@ impl<'a> FlatpakManager<'a> {
     fn check_required_version(manifest: &Manifest) -> Result<()> {
         let required = manifest.finish_args.iter().find_map(|arg| {
             let (key, value) = arg.split_once('=')?;
-            if key == "--require-version" {
-                Some(value)
-            } else {
-                None
-            }
+            (key == "--require-version").then_some(value)
         });
-        if let Some(required) = required {
-            let version = String::from_utf8_lossy(
-                &std::process::Command::new("flatpak")
-                    .arg("--version")
-                    .output()
-                    .context("Failed to get flatpak version")?
-                    .stdout,
-            )
+        let Some(required) = required else {
+            return Ok(());
+        };
+        let output = run_command_output("flatpak", &["--version"])
+            .context("Failed to get flatpak version")?;
+        let version = String::from_utf8_lossy(&output.stdout)
             .replace("Flatpak ", "")
             .trim()
             .to_string();
-            if version_less_than(&version, required) {
-                return Err(anyhow::anyhow!(
-                    "Manifest requires flatpak >= {required} but {version} is installed"
-                ));
-            }
+        if version_less_than(&version, required) {
+            return Err(anyhow::anyhow!(
+                "Manifest requires flatpak >= {required} but {version} is installed"
+            ));
         }
         Ok(())
     }
@@ -1042,7 +1037,13 @@ impl<'a> FlatpakManager<'a> {
         }
 
         let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_command("flatpak", &args_str, Some(self.state.base_dir.as_path()))
+        run_command_for_purpose(
+            "flatpak",
+            &args_str,
+            Some(self.state.base_dir.as_path()),
+            RunPurpose::App,
+            &manifest.command,
+        )
     }
 
     pub fn export_bundle(&self) -> Result<()> {
@@ -1123,10 +1124,12 @@ impl<'a> FlatpakManager<'a> {
     pub fn runtime_terminal(&self) -> Result<()> {
         let manifest = self.manifest.as_ref().context("No manifest available")?;
         let sdk_id = format!("{}//{}", manifest.sdk, manifest.runtime_version);
-        run_command(
+        run_command_for_purpose(
             "flatpak",
             &["run", "--command=bash", &sdk_id],
             Some(self.state.base_dir.as_path()),
+            RunPurpose::Shell,
+            "bash",
         )
     }
 
@@ -1139,7 +1142,13 @@ impl<'a> FlatpakManager<'a> {
         args.push("bash".to_string());
 
         let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_command("flatpak", &args_str, Some(self.state.base_dir.as_path()))
+        run_command_for_purpose(
+            "flatpak",
+            &args_str,
+            Some(self.state.base_dir.as_path()),
+            RunPurpose::Shell,
+            "bash",
+        )
     }
 
     pub fn select_manifest(&mut self, path: Option<PathBuf>) -> Result<()> {
