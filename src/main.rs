@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
 use nix::unistd::{getpid, setpgid};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod build_dirs;
@@ -71,51 +71,30 @@ enum Commands {
 }
 
 fn get_base_dir() -> anyhow::Result<PathBuf> {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .output();
-
-    let raw = if let Ok(output) = output
-        && output.status.success()
-    {
-        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
-    } else {
+    let cwd = std::env::current_dir().context("Failed to get current directory")?;
+    let base = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    if base.is_none() {
         verbose("Not in a git repository, using current directory as base");
-        PathBuf::from(".")
-    };
-    raw.canonicalize()
+    }
+    base.unwrap_or(&cwd)
+        .canonicalize()
         .context("Failed to resolve base directory")
 }
 
 fn check_dependencies() -> anyhow::Result<()> {
-    let required = [("git", "git"), ("flatpak", "flatpak")];
     let mut missing = Vec::new();
 
-    for (cmd, name) in &required {
-        if Command::new(cmd)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
-        {
-            missing.push(*name);
-        }
+    if !crate::command::host_command_exists("git", &["--version"]) {
+        missing.push("git");
     }
-
-    if Command::new("flatpak-builder")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-        && Command::new("flatpak")
-            .args(["run", "org.flatpak.Builder", "--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_err()
+    if !crate::command::host_command_exists("flatpak", &["--version"]) {
+        missing.push("flatpak");
+    }
+    if !crate::command::host_command_exists("flatpak-builder", &["--version"])
+        && !crate::command::host_command_exists(
+            "flatpak",
+            &["run", "org.flatpak.Builder", "--version"],
+        )
     {
         missing.push("flatpak-builder or org.flatpak.Builder");
     }
@@ -211,6 +190,13 @@ fn main() -> ExitCode {
                     eprintln!();
                     utils::status_info("Interrupted");
                     return ExitCode::from(130);
+                }
+                // The app or shell exiting non-zero isn't a flatplay error; pass its code on.
+                if let Some(failed) = error.downcast_ref::<command::ProcessFailed>()
+                    && failed.purpose != command::RunPurpose::Build
+                {
+                    utils::status_error(failed.to_string());
+                    return ExitCode::from(failed.suggested_exit_code());
                 }
                 utils::status_error(format!("Error: {error}"));
                 ExitCode::FAILURE
